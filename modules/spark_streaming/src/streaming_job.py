@@ -272,8 +272,16 @@ def run_kafka_streaming_mode(
         .start()
     )
 
-    logger.info("Spark Structured Streaming đang chạy cho cả 2 nhánh movie-events và tmdb-snapshots...")
-    spark.streams.awaitAnyTermination()
+    logger.info("Spark Structured Streaming đang chạy cho cả 2 nhánh movie-events và tmdb-snapshots (nhấn Ctrl+C để dừng)...")
+    try:
+        spark.streams.awaitAnyTermination()
+    except (KeyboardInterrupt, Exception) as exc:
+        logger.info("Đã nhận tín hiệu dừng Streaming Query.")
+        try:
+            movie_query.stop()
+            tmdb_query.stop()
+        except Exception:
+            pass
 
 
 def load_env_file() -> None:
@@ -305,6 +313,12 @@ def main() -> None:
     args = parser.parse_args()
 
     spark = create_spark_session()
+    import signal
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    except Exception:
+        pass
+
     try:
         if args.mode == "sample":
             run_sample_mode(spark, Path(args.output_dir), es_url=None)
@@ -318,8 +332,13 @@ def main() -> None:
                 es_url=args.es_url,
                 output_dir=Path(args.output_dir),
             )
+    except KeyboardInterrupt:
+        logger.info("Đã dừng tiến trình Spark Streaming an toàn theo yêu cầu người dùng (Ctrl+C).")
     finally:
-        spark.stop()
+        try:
+            spark.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

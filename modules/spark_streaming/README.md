@@ -133,7 +133,20 @@ make -C modules/spark_streaming clean
 
 ## 6. Chạy với Kafka Ingestion thật (Liên thông Module 02 -> Module 05)
 
-Khi muốn chạy kiểm thử liên thông dữ liệu luồng thực tế:
+### Bước 6.1: Kiểm thử tự động với Kafka thật (Integration Tests)
+
+Chạy bộ kiểm thử tự động đọc trực tiếp từ Kafka Broker thật (`127.0.0.1:9092`) với cơ chế `trigger(availableNow=True)`:
+
+```bash
+make -C modules/spark_streaming integration
+```
+*Kết quả xác nhận:*
+- Đọc stream từ topic `movie-events` thật, xác thực schema, dedup `event_id`, tính cửa sổ 10m/1h và static join canonical reference.
+- Đọc stream từ topic `tmdb-snapshots` thật và tính `popularity_delta`.
+
+### Bước 6.2: Khởi động Spark Structured Streaming lắng nghe liên tục
+
+Khi muốn chạy lắng nghe trực tiếp thời gian thực:
 
 ```bash
 # 1. Khởi động Kafka Broker cục bộ (Module 02)
@@ -142,10 +155,10 @@ make -C modules/kafka_ingestion start
 # 2. Tạo topics nếu chưa có
 make -C modules/kafka_ingestion topics
 
-# 3. Phát luồng sự kiện mẫu vào Kafka
+# 3. Phát luồng sự kiện vào Kafka
 make -C modules/kafka_ingestion replay RATE=100 BATCH_SIZE=50 LIMIT=500
 
-# 4. Khởi động Spark Structured Streaming lắng nghe Kafka
+# 4. Khởi động Spark Structured Streaming lắng nghe Kafka (nhấn Ctrl+C để dừng êm)
 make -C modules/spark_streaming run-kafka
 ```
 

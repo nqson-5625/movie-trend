@@ -23,7 +23,7 @@ ES_URL ?= http://127.0.0.1:9200
 NAMESPACE ?= bigdata
 K8S_MANIFEST := $(MODULE_DIR)/k8s/01-spark-streaming.yaml
 
-.PHONY: help setup test sample run-sample kafka run-kafka up down status logs clean
+.PHONY: help setup test integration sample run-sample kafka run-kafka up down status logs clean
 
 help:
 	@printf '%s\n' \
@@ -35,6 +35,7 @@ help:
 	  'Lệnh phát triển & kiểm thử (Local / WSL):' \
 	  '  setup        Cài đặt thư viện trong requirements.txt vào virtualenv' \
 	  '  test         Chạy toàn bộ Unit Test & Acceptance Test 21.4 với pytest' \
+	  '  integration  Chạy Integration Test trực tiếp với Kafka thật (127.0.0.1:9092)' \
 	  '  run-sample   Chạy chế độ sample (đọc & xuất dữ liệu tại data/test_data/)' \
 	  '  run-kafka    Chạy Spark Structured Streaming lắng nghe Kafka thật' \
 	  '  clean        Xóa các file output và checkpoint tạm (giữ nguyên file input mẫu)' \
@@ -50,6 +51,10 @@ setup:
 
 test:
 	cd "$(PROJECT_ROOT)" && SPARK_LOCAL_IP=127.0.0.1 "$(PYTHON)" -m pytest modules/spark_streaming/tests/test_spark_streaming.py -v
+
+integration:
+	cd "$(PROJECT_ROOT)" && SPARK_LOCAL_IP=127.0.0.1 SPARK_KAFKA_PACKAGE="$(KAFKA_PACKAGE)" \
+	"$(PYTHON)" -m pytest modules/spark_streaming/tests/test_kafka_integration.py -v
 
 sample: run-sample
 run-sample:
