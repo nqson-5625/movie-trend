@@ -88,6 +88,24 @@ def _search_agg(client: ESClient, index_name: str, body: Dict[str, Any]) -> Dict
     return client._request("POST", f"/{index_name}/_search", json_body=body).json()
 
 
+def _mismatched_metadata_filter(expected: Dict[str, str]) -> Dict[str, Any]:
+    """Chọn document thiếu hoặc sai ít nhất một field metadata bắt buộc."""
+    return {
+        "bool": {
+            "must_not": [
+                {"bool": {"filter": [{"term": {field: value}} for field, value in expected.items()]}}
+            ]
+        }
+    }
+
+
+def _exact_hit_count(response: Dict[str, Any], index_name: str) -> int:
+    total = response["hits"]["total"]
+    if total.get("relation") != "eq":
+        raise ValueError(f"{index_name}: ES không trả tổng document chính xác: {total!r}")
+    return int(total["value"])
+
+
 def verify_and_build_p3_ready_report(
     *,
     manifest_path: Path,
@@ -116,23 +134,19 @@ def verify_and_build_p3_ready_report(
         src_idx,
         {
             "size": 0,
+            "track_total_hits": True,
             "aggs": {
                 "sum_inter": {"sum": {"field": "interaction_count"}},
                 "sum_rating": {"sum": {"field": "rating_count"}},
                 "mismatch_meta": {
-                    "filter": {
-                        "bool": {
-                            "must_not": [
-                                {"term": {"batch_run_id": run_id}},
-                                {"term": {"batch_cutoff_time": cutoff}},
-                            ]
-                        }
-                    }
+                    "filter": _mismatched_metadata_filter(
+                        {"batch_run_id": run_id, "batch_cutoff_time": cutoff}
+                    )
                 },
             },
         },
     )
-    src_rows = int(src_res["hits"]["total"]["value"])
+    src_rows = _exact_hit_count(src_res, src_idx)
     src_aggs = src_res["aggregations"]
     if src_rows <= 0:
         raise ValueError(f"{src_idx}: không có document nào trên ES")
@@ -153,18 +167,17 @@ def verify_and_build_p3_ready_report(
         ana_idx,
         {
             "size": 0,
+            "track_total_hits": True,
             "aggs": {
                 "mismatch_meta": {
-                    "filter": {
-                        "bool": {
-                            "must_not": [
-                                {"term": {"batch_run_id": run_id}},
-                                {"term": {"batch_cutoff_time": cutoff}},
-                                {"term": {"ref_version": ref_version}},
-                                {"term": {"manifest_hash": manifest_sha256}},
-                            ]
+                    "filter": _mismatched_metadata_filter(
+                        {
+                            "batch_run_id": run_id,
+                            "batch_cutoff_time": cutoff,
+                            "ref_version": ref_version,
+                            "manifest_hash": manifest_sha256,
                         }
-                    }
+                    )
                 },
                 "by_period": {
                     "terms": {"field": "period_type", "size": 10},
@@ -176,7 +189,7 @@ def verify_and_build_p3_ready_report(
             },
         },
     )
-    ana_rows = int(ana_res["hits"]["total"]["value"])
+    ana_rows = _exact_hit_count(ana_res, ana_idx)
     ana_aggs = ana_res["aggregations"]
     if ana_rows <= 0:
         raise ValueError(f"{ana_idx}: không có document nào trên ES")

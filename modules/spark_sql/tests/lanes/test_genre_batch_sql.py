@@ -16,6 +16,7 @@ from modules.elasticsearch.common.publication.ready_report import (
     validate_ready_reports_pair,
 )
 from modules.elasticsearch.lanes.genre_batch.emit_ready_report import (
+    _mismatched_metadata_filter,
     build_p3_ready_report,
     verify_and_build_p3_ready_report,
 )
@@ -258,8 +259,10 @@ class _FakeESResponse:
 class _FakeESClient:
     def __init__(self, responses: dict[str, dict]) -> None:
         self._responses = responses
+        self.requests: list[tuple[str, dict]] = []
 
     def _request(self, method: str, path: str, **kwargs) -> _FakeESResponse:
+        self.requests.append((path, kwargs["json_body"]))
         return _FakeESResponse(self._responses[path])
 
 
@@ -285,7 +288,7 @@ def test_verify_and_build_p3_ready_report_rejects_missing_or_mismatched_es(tmp_p
     ok_es = _FakeESClient(
         {
             "/genre_trends_20261024t104145z/_search": {
-                "hits": {"total": {"value": 11}},
+                "hits": {"total": {"value": 11, "relation": "eq"}},
                 "aggregations": {
                     "sum_inter": {"value": 16.0},
                     "sum_rating": {"value": 16.0},
@@ -293,7 +296,7 @@ def test_verify_and_build_p3_ready_report_rejects_missing_or_mismatched_es(tmp_p
                 },
             },
             "/analytics_genre_trends_20261024t104145z/_search": {
-                "hits": {"total": {"value": 27}},
+                "hits": {"total": {"value": 27, "relation": "eq"}},
                 "aggregations": {
                     "mismatch_meta": {"doc_count": 0},
                     "by_period": {
@@ -321,7 +324,7 @@ def test_verify_and_build_p3_ready_report_rejects_missing_or_mismatched_es(tmp_p
     missing_es = _FakeESClient(
         {
             "/genre_trends_20261024t104145z/_search": {
-                "hits": {"total": {"value": 1}},
+                "hits": {"total": {"value": 1, "relation": "eq"}},
                 "aggregations": {"sum_inter": {"value": 2.0}, "sum_rating": {"value": 2.0}, "mismatch_meta": {"doc_count": 0}},
             }
         }
@@ -343,6 +346,94 @@ def test_verify_and_build_p3_ready_report_rejects_missing_or_mismatched_es(tmp_p
             sql_test_result="FAIL",
             client=ok_es,  # type: ignore[arg-type]
         )
+
+
+def test_ready_report_uses_exact_counts_above_ten_thousand(tmp_path: Path) -> None:
+    manifest = {
+        "run_id": "20261122T112556Z",
+        "batch_cutoff_time": "2018-10-01T00:00:00Z",
+        "reference": {"ref_version": "ref-v1"},
+        "jobs": {"genre_daily_stats": {"counters": {"framework": {
+            "Reduce output records": 32894, "Reduce input records": 274480,
+        }}}},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    source_index = "genre_trends_20261122t112556z"
+    analytics_index = "analytics_genre_trends_20261122t112556z"
+    responses = {
+        f"/{source_index}/_search": {
+            "hits": {"total": {"value": 32894, "relation": "eq"}},
+            "aggregations": {"sum_inter": {"value": 274480.0}, "sum_rating": {"value": 274480.0},
+                             "mismatch_meta": {"doc_count": 0}},
+        },
+        f"/{analytics_index}/_search": {
+            "hits": {"total": {"value": 65000, "relation": "eq"}},
+            "aggregations": {
+                "mismatch_meta": {"doc_count": 0},
+                "by_period": {"buckets": [
+                    {"key": "day", "doc_count": 32894, "sum_inter": {"value": 274480.0}, "sum_rating": {"value": 274480.0}},
+                    {"key": "month", "doc_count": 20000, "sum_inter": {"value": 274480.0}, "sum_rating": {"value": 274480.0}},
+                    {"key": "year", "doc_count": 12106, "sum_inter": {"value": 274480.0}, "sum_rating": {"value": 274480.0}},
+                ]},
+            },
+        },
+    }
+    client = _FakeESClient(responses)
+    report = verify_and_build_p3_ready_report(
+        manifest_path=manifest_path,
+        source_physical_index=source_index,
+        analytics_physical_index=analytics_index,
+        client=client,  # type: ignore[arg-type]
+    )
+    assert [entry.row_count for entry in report.indices] == [32894, 65000]
+    assert len(client.requests) == 2
+    assert all(body["track_total_hits"] is True for _, body in client.requests)
+    source_query = client.requests[0][1]
+    analytics_query = client.requests[1][1]
+    assert source_query["aggs"]["mismatch_meta"]["filter"] == _mismatched_metadata_filter({
+        "batch_run_id": manifest["run_id"],
+        "batch_cutoff_time": manifest["batch_cutoff_time"],
+    })
+    assert analytics_query["aggs"]["mismatch_meta"]["filter"] == _mismatched_metadata_filter({
+        "batch_run_id": manifest["run_id"],
+        "batch_cutoff_time": manifest["batch_cutoff_time"],
+        "ref_version": manifest["reference"]["ref_version"],
+        "manifest_hash": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+    })
+
+    responses[f"/{source_index}/_search"]["hits"]["total"] = {"value": 10000, "relation": "gte"}
+    with pytest.raises(ValueError, match="chính xác"):
+        verify_and_build_p3_ready_report(
+            manifest_path=manifest_path,
+            source_physical_index=source_index,
+            analytics_physical_index=analytics_index,
+            client=_FakeESClient(responses),  # type: ignore[arg-type]
+        )
+
+
+def test_metadata_filter_flags_each_individually_wrong_field() -> None:
+    expected = {
+        "batch_run_id": "run-1",
+        "batch_cutoff_time": "2018-10-01T00:00:00Z",
+        "ref_version": "ref-v1",
+        "manifest_hash": "a" * 64,
+    }
+    query = _mismatched_metadata_filter(expected)
+
+    def matches(q: dict, doc: dict) -> bool:
+        if "term" in q:
+            return all(doc.get(field) == value for field, value in q["term"].items())
+        clause = q["bool"]
+        return (all(matches(item, doc) for item in clause.get("filter", []))
+                and all(not matches(item, doc) for item in clause.get("must_not", [])))
+
+    assert not matches(query, expected)
+    for field in expected:
+        wrong = {**expected, field: "wrong"}
+        assert matches(query, wrong), field
+        missing = {k: v for k, v in expected.items() if k != field}
+        assert matches(query, missing), field
 
 
 def test_query3_iso_week_sql_executes_in_spark_35_across_year_boundaries() -> None:
