@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 
+from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import round_half_up
 from modules.spark_sql.common.writers.key_serializer import build_record_id, serialize_key_v1
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -44,7 +45,8 @@ SOURCE_TEMP_VIEW = {"movie_realtime_stats": "rt_movie", "genre_realtime": "rt_ge
 SIZES = {"10m": timedelta(minutes=10), "1h": timedelta(hours=1)}
 BATCH_CUTOFF = "2018-10-01T00:00:00Z"
 # Cột business của growth được copy nguyên từ history sang current (contract 6: "toàn bộ business fields")
-BUSINESS_FIELDS = ("window_start", "window_end", "window_size", "entity_type", "entity_key", "movieId", "genre",
+BUSINESS_FIELDS = ("window_start", "window_end", "window_size", "entity_type", "entity_key", "entity_name",
+                   "movieId", "genre",
                    "title", "title_source", "current_window_count", "previous_window_count",
                    "previous_window_present", "trending_score", "rating_count", "rating_sum", "avg_rating",
                    "updated_at", "timeline_mode")
@@ -267,7 +269,7 @@ def test_source_windows_are_aligned_half_open_and_unique(family):
         assert (start - datetime(1970, 1, 1, tzinfo=timezone.utc)) % size == timedelta(0), "window phải align UTC"
         assert ts(r["window_end"]) - start == size
         assert r["interaction_count"] == r["rating_count"]
-        assert r["avg_rating"] == round(r["rating_sum"] / r["rating_count"], 4)  # giống F.round(...,4) Module 05
+        assert r["avg_rating"] == round_half_up(r["rating_sum"] / r["rating_count"])  # F.round(...,4) HALF_UP Module 05
         keys.add((r[SOURCE_ENTITY[family]], r["window_start"], r["window_size"]))
     assert len(keys) == len(rows), "trùng grain (entity, window_start, window_size)"
     assert {r["window_size"] for r in rows} == set(SIZES)
@@ -377,6 +379,26 @@ def test_history_title_enrichment_is_label_only_with_fallback():
             assert r["entity_key"] == r["genre"] and r["movieId"] is None and r["title"] is None
     assert any(r["entity_type"] == "movie" and r["title"] is None for r in fixture("analytics_growth")), \
         "cần ca thiếu title để D4 fallback entity_key"
+
+
+def test_every_analytics_row_has_id_and_name_for_dashboard():
+    """Dashboard dùng cả cột ID và cột name: ID = entity_key (+ movieId ở dòng movie), name = entity_name khác null.
+
+    entity_name = title nếu có, 'MovieLens <movieId>' khi thiếu title, tên genre với dòng genre; title vẫn là nhãn
+    reference thật (nullable, truy vết qua title_source), không bị ghi đè bằng chuỗi fallback.
+    """
+    ref = reference()
+    rows = fixture("analytics_growth") + [r for s in snapshots() for r in current(s)]
+    for r in rows:
+        assert r["entity_key"] and r["entity_name"], r
+        if r["entity_type"] == "movie":
+            assert r["movieId"] is not None
+            title = ref.get(r["movieId"], {}).get("title")
+            assert r["entity_name"] == (title or f"MovieLens {r['movieId']}")
+        else:
+            assert r["entity_name"] == r["genre"] == r["entity_key"]
+    assert any(r["entity_name"].startswith("MovieLens ") and r["title"] is None for r in rows), \
+        "fixture phải có ca name fallback"
 
 
 def test_history_has_incomplete_window_newer_than_every_boundary():
@@ -513,3 +535,71 @@ def test_loader_plan_loads_every_published_snapshot_into_dev_namespace():
         assert [{k: v for k, v in r.items() if k != "_id"} for r in records]
         family = next(f for f in FAMILIES if index == f"dev_p4_{f}" or index.startswith(f"dev_p4_{f}-v"))
         assert any(fnmatch.fnmatchcase(index, p) for p in template(family)["index_patterns"]), index
+
+
+# ---------------- snapshot output Spark Streaming (source_snapshot, P4.1 snapshot_pass) ----------------
+
+def _snapshot_dir(tmp_path: Path) -> Path:
+    d = tmp_path / "snapshot_id=20990101T000000Z"
+    d.mkdir()
+    for family in SOURCES:
+        (d / f"{family}.jsonl").write_text((FIXTURES_DIR / f"{family}.jsonl").read_text(encoding="utf-8"),
+                                           encoding="utf-8")
+    return d
+
+
+def test_snapshot_profile_accepts_canonical_writer_output():
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import profile
+    for family in SOURCES:
+        prof = profile(family, fixture(family))
+        assert prof["errors"] == []
+        assert prof["sizes"]["10m"]["interaction_count"] == prof["sizes"]["1h"]["interaction_count"]
+
+
+def test_snapshot_avg_uses_spark_half_up_rounding():
+    """40.5/16 = 2.53125: F.round của Spark (HALF_UP) ra 2.5313; round() của Python ra 2.5312."""
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import profile
+    row = {"window_start": "2018-09-20T09:00:00Z", "window_end": "2018-09-20T10:00:00Z", "window_size": "1h",
+           "genre": "Drama", "interaction_count": 16, "rating_count": 16, "rating_sum": 40.5, "avg_rating": 2.5313,
+           "updated_at": "2026-11-12T06:13:28Z"}
+    errors = profile("genre_realtime", [row, {**row, "window_size": "10m", "window_end": "2018-09-20T09:10:00Z"}])["errors"]
+    assert errors == []
+    assert profile("genre_realtime", [{**row, "avg_rating": 2.5312}])["errors"]
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: {**r, "extra": 1},
+    lambda r: {**r, "window_size": "5m"},
+    lambda r: {**r, "window_start": "2018-09-20T09:11:00Z"},
+    lambda r: {**r, "rating_count": r["rating_count"] + 1},
+])
+def test_snapshot_profile_rejects_rows_the_writer_never_produces(mutate):
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import profile
+    rows = fixture("movie_realtime_stats")
+    assert profile("movie_realtime_stats", [mutate(rows[0])] + rows[1:])["errors"]
+    assert profile("movie_realtime_stats", rows + rows[:1])["errors"], "trùng grain"
+
+
+def test_snapshot_manifest_checks_contract_counts_and_detects_tampering(tmp_path):
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import build_manifest, load_manifest, write_json
+    d = _snapshot_dir(tmp_path)
+    with pytest.raises(ValueError, match="contract"):
+        build_manifest(d)  # fixture nhỏ không phải replay đầy đủ 201.627 / 127.770 dòng
+    manifest = build_manifest(d, check_contract_counts=False)
+    assert manifest["status"] == "snapshot_pass" and manifest["live_pass"] is False
+    assert manifest["complete_basis"] == "replay_eof"
+    assert manifest["source_complete_through"] == max(r["window_end"] for f in SOURCES for r in fixture(f))
+    write_json(d / "manifest.json", manifest)
+    assert load_manifest(d)["snapshot_id"] == "20990101T000000Z"
+    with (d / "genre_realtime.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("\n")
+    with pytest.raises(ValueError, match="đã đổi"):
+        load_manifest(d)
+
+
+def test_snapshot_ids_equal_spark_streaming_literal_ids():
+    from modules.elasticsearch.lanes.movielens_realtime.load_fixtures import build_records
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import doc_id
+    for family in SOURCES:
+        for rec in build_records(family, fixture(family)):
+            assert doc_id(family, rec) == rec["_id"]

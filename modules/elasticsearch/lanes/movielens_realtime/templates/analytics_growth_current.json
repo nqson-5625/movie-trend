@@ -33,6 +33,10 @@
         "entity_key": {
           "type": "keyword"
         },
+        "entity_name": {
+          "type": "keyword",
+          "ignore_above": 512
+        },
         "movieId": {
           "type": "integer"
         },

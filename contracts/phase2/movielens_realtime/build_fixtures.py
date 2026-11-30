@@ -19,6 +19,7 @@ import json
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 LANE_DIR = Path(__file__).resolve().parent
@@ -32,6 +33,9 @@ SOURCE_UPDATED_AT = "2026-11-26T00:00:00Z"  # processing time giả lập của 
 HISTORY_RUN_ID = "fixture-p4-history-g1"
 HISTORY_PUBLISHED_AT = "2026-11-26T00:30:00Z"
 WINDOW_SIZES = {"10m": timedelta(minutes=10), "1h": timedelta(hours=1)}
+# entity_name: tên hiển thị luôn khác null cho dashboard (cột name đi cùng cột ID entity_key/movieId).
+# Phim thiếu title trong reference -> "MovieLens <movieId>" (cùng quy ước "TMDB <tmdbId>" của D5); genre -> tên genre.
+MOVIE_NAME_FALLBACK = "MovieLens "
 
 # Trích từ contracts/samples/movie-reference.sample.tsv (ref_version 20261010-01e56f1d).
 # movieId 999001 cố ý KHÔNG có trong reference: title=null và genre=UNKNOWN (join miss).
@@ -41,6 +45,7 @@ REFERENCE = {
     222: ("Circle of Friends (1995)", "Drama|Romance"),
     227: ("Drop Zone (1994)", "Action|Thriller"),
     343: ("Baby-Sitters Club, The (1995)", "Children"),
+    590: ("Dances with Wolves (1990)", "Adventure|Drama|Western"),
 }
 
 # (event_time UTC, movieId, rating) — mỗi dòng là một rating MovieLens đã dedup.
@@ -49,6 +54,9 @@ EVENTS = [
     ("2018-09-20T09:15:00Z", 222, 4.0),
     ("2018-09-20T09:20:00Z", 343, 3.0),
     ("2018-09-20T09:30:00Z", 227, 3.5),
+    # Phim 590 chỉ có rating trước 10:00: với T query 8 = 11:00 (P2) nó chỉ nằm ở phía Batch, không có cửa sổ RT >= T
+    ("2018-09-20T09:41:00Z", 590, 4.0),
+    ("2018-09-20T09:48:00Z", 590, 4.5),
     # 1h 10:00 — previous của 1h được chọn ở snapshot s002, đồng thời là 1h được chọn ở s001
     ("2018-09-20T10:05:00Z", 222, 5.0),
     ("2018-09-20T10:10:00Z", 222, 4.0),
@@ -96,6 +104,11 @@ def fmt_ts(value: datetime) -> str:
     return value.strftime(TS_FORMAT)
 
 
+def round_half_up(value: float, digits: int = 4) -> float:
+    """Giống F.round của Spark Streaming (HALF_UP); round() của Python làm tròn về số chẵn (2.53125 -> 2.5312)."""
+    return float(Decimal(repr(value)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
+
+
 def window_start(ts: datetime, size: timedelta) -> datetime:
     """Cửa sổ tumbling nửa mở [start, end) align UTC, giống F.window của Spark."""
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -123,7 +136,8 @@ def aggregate(entity_of) -> list[dict]:
     return [
         {"window_start": fmt_ts(start), "window_end": fmt_ts(start + WINDOW_SIZES[size_label]),
          "window_size": size_label, "entity": entity, "interaction_count": count, "rating_count": count,
-         "rating_sum": round(total, 4), "avg_rating": round(total / count, 4), "updated_at": SOURCE_UPDATED_AT}
+         "rating_sum": round_half_up(total), "avg_rating": round_half_up(round_half_up(total) / count),
+         "updated_at": SOURCE_UPDATED_AT}
         for (size_label, start, entity), (count, total) in sorted(acc.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2])))
     ]
 
@@ -158,13 +172,16 @@ def build_history(movies: list[dict], genres: list[dict]) -> list[dict]:
             if entity_type == "movie":
                 title = REFERENCE.get(r["movieId"], (None, None))[0]
                 movie_id, genre = r["movieId"], None
+                name = title or f"{MOVIE_NAME_FALLBACK}{movie_id}"
             else:
                 title, movie_id, genre = None, None, r["genre"]
+                name = genre
             rows.append({
                 "schema_version": SCHEMA_VERSION, "analytics_run_id": HISTORY_RUN_ID,
                 "published_at": HISTORY_PUBLISHED_AT,
                 "window_start": r["window_start"], "window_end": r["window_end"], "window_size": r["window_size"],
-                "entity_type": entity_type, "entity_key": str(r[key_field]), "movieId": movie_id, "genre": genre,
+                "entity_type": entity_type, "entity_key": str(r[key_field]), "entity_name": name,
+                "movieId": movie_id, "genre": genre,
                 "title": title, "title_source": f"movie_reference/{REF_VERSION}" if title else None,
                 "current_window_count": r["interaction_count"], "previous_window_count": previous,
                 "previous_window_present": prev is not None,
