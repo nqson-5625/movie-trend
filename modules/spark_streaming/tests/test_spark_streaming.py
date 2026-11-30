@@ -306,7 +306,8 @@ def test_bulk_upsert_elasticsearch_uses_spark_streaming_owner(monkeypatch, caplo
         {"doc_id": "550", "tmdbId": 550, "title": "Fight Club"},
         {"doc_id": "551", "tmdbId": 551, "title": "Bad Doc"},
     ]
-    count = bulk_upsert_elasticsearch("http://127.0.0.1:9200", "tmdb_realtime", records, timeout=15)
+    # strict=False: chế độ cũ (chỉ warning). Mặc định strict=True ném lỗi, xem tests/test_live_pass.py (P4.2).
+    count = bulk_upsert_elasticsearch("http://127.0.0.1:9200", "tmdb_realtime", records, timeout=15, strict=False)
 
     assert count == 1
     assert captured["init"] == {
@@ -340,7 +341,7 @@ def test_bulk_upsert_elasticsearch_rejects_unauthorized_index():
 
 
 def test_bulk_upsert_elasticsearch_connection_error_returns_zero(monkeypatch, caplog):
-    """Kiểm tra lỗi kết nối mạng/ES trả về 0 và ghi warning thay vì làm crash job."""
+    """strict=False: lỗi kết nối mạng/ES trả về 0 và ghi warning (chỉ dùng thử nghiệm, không cho live_pass)."""
     client = ESClient(
         owner="spark_streaming",
         base_url="http://127.0.0.1:9200",
@@ -357,6 +358,7 @@ def test_bulk_upsert_elasticsearch_connection_error_returns_zero(monkeypatch, ca
         "tmdb_realtime",
         [{"doc_id": "550", "tmdbId": 550}],
         client=client,
+        strict=False,  # chế độ cũ; mặc định strict=True ném lại lỗi mạng (tests/test_live_pass.py)
     )
     assert count == 0
     assert "Không đẩy được dữ liệu lên Elasticsearch" in caplog.text

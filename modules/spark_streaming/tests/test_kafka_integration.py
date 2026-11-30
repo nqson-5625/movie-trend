@@ -47,6 +47,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def spark():
+    from pyspark import SparkContext
+    if SparkContext._gateway is not None:
+        # JVM đã được test khác khởi động không kèm spark-sql-kafka; Spark không nạp thêm jar vào JVM đang chạy.
+        pytest.skip("Chạy test Kafka trong tiến trình riêng: make -C modules/spark_streaming integration")
     session = (
         SparkSession.builder.appName("test-spark-kafka-integration")
         .master("local[2]")
@@ -158,3 +162,63 @@ def test_spark_streaming_real_kafka_tmdb_snapshots(spark):
     assert len(tmdb_batches) > 0, "Không nhận được batch nào từ Kafka topic tmdb-snapshots"
     assert tmdb_batches[0]["count"] > 0, "Số lượng bản ghi TMDB realtime phải lớn hơn 0"
 
+
+
+# ---------------- Phase 2 P4.2/P4.3: restart + replay + Bulk lỗi trên Kafka thật ----------------
+
+def test_movie_state_survives_restart_and_bulk_failure_with_real_kafka(spark, tmp_path):
+    """Kafka thật, topic riêng: lô A -> restart -> lô B (có event trùng lô A) -> lô C ghi ES lỗi -> restart.
+    Kết quả cuối phải bằng batch Spark trên tập event duy nhất: không giảm, không nhân (live_pass P4.3)."""
+    import uuid
+
+    from kafka import KafkaProducer
+    from kafka.admin import KafkaAdminClient, NewTopic
+
+    from ..src.streaming_job import ensure_state_matches_checkpoint, make_movie_batch_processor
+    from ..src.window_state import MovieWindowStateStore
+    from .test_live_pass import BATCHES, FakeES, assert_same_counts, expected
+
+    topic = f"p4-livepass-{uuid.uuid4().hex[:8]}"
+    admin = KafkaAdminClient(bootstrap_servers=KAFKA_BOOTSTRAP)
+    admin.create_topics([NewTopic(topic, num_partitions=1, replication_factor=1)])
+    producer = KafkaProducer(bootstrap_servers=KAFKA_BOOTSTRAP)
+    ref_path = PROJECT_ROOT / "contracts" / "samples" / "movie-reference.sample.tsv"
+    ref_df = load_canonical_reference(spark, str(ref_path)).cache()
+    ckpt, state = tmp_path / "ckpt", tmp_path / "state.sqlite3"
+
+    def send(lines):
+        for line in lines:
+            producer.send(topic, line.encode("utf-8"))
+        producer.flush()
+
+    def run(sink):
+        store = MovieWindowStateStore(state)
+        try:
+            ensure_state_matches_checkpoint(store, str(ckpt))
+            query = (spark.readStream.format("kafka").option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+                     .option("subscribe", topic).option("startingOffsets", "earliest").load()
+                     .writeStream.foreachBatch(make_movie_batch_processor(ref_df, store, sink))
+                     .option("checkpointLocation", str(ckpt)).trigger(availableNow=True).start())
+            store.bind_query(str(query.id))
+            query.awaitTermination(timeout=120)
+        finally:
+            store.close()
+
+    es = FakeES()
+    try:
+        send(BATCHES[0])
+        run(es)
+        before = {k: v["interaction_count"] for k, v in es.docs.items()}
+        send(BATCHES[1])
+        run(es)  # restart 1
+        assert all(es.docs[k]["interaction_count"] >= n for k, n in before.items()), "không giảm sau restart"
+        send(BATCHES[2])
+        es.fail_on_calls = {es.calls + 1}  # lần ghi movie của micro-batch kế tiếp lỗi
+        with pytest.raises(Exception):
+            run(es)
+        run(es)  # restart 2: Spark chạy lại batch lỗi, state đã có batch đó -> chỉ ghi lại giá trị tuyệt đối
+        assert_same_counts(es.docs, expected(spark, ref_df, BATCHES))
+    finally:
+        producer.close()
+        admin.delete_topics([topic])
+        admin.close()
