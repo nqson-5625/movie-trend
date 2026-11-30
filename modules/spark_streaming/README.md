@@ -2,7 +2,7 @@
 
 Tầng xử lý dữ liệu thời gian thực (**Speed Layer**) sử dụng **Spark Structured Streaming** trong kiến trúc **Lambda Architecture** của dự án phân tích xu hướng tương tác phim (Movie-Trend).
 
-- **Phụ trách (Owner):** Thắng, Hiếu (Module 05). Phase 2: Hiếu (P4) phụ trách state bền vững và Bulk strict của nhánh movie-events cho live_pass (Kickoff P4.2/P4.3).
+- **Phụ trách (Owner):** Thắng (Module 05)
 - **Vị trí hệ thống:** `modules/spark_streaming`
 - **Môi trường mục tiêu:** 01 Ubuntu VM (8 GB RAM), hỗ trợ chạy trực tiếp trên Local / WSL2 hoặc triển khai lên **Kubernetes (k3s)** (namespace `bigdata`).
 - **Hợp đồng dữ liệu:** Tuân thủ 100% [DATA_CONTRACT.md](../../DATA_CONTRACT.md) (Mục 5, 8, 11, 12, 16, 17, 21.4).
@@ -54,13 +54,10 @@ modules/spark_streaming/
 │   ├── __init__.py
 │   ├── transforms.py       # Logic lõi: parse, validate, tính window 10m/1h, join reference, delta TMDB
 │   ├── es_sink.py          # Sink kết quả ra Elasticsearch _bulk API và file JSONL
-│   ├── window_state.py     # State bền vững (SQLite) nhánh movie-events: dedup, tổng cửa sổ, last_batch_id
 │   └── streaming_job.py    # Entrypoint điều phối (hỗ trợ cả mode sample và mode kafka)
 ├── tests/
 │   ├── __init__.py
 │   └── test_spark_streaming.py  # 4 bộ kiểm thử unit & acceptance tests (pytest)
-│   ├── test_live_pass.py        # Phase 2 P4.2/P4.3: restart, replay, Bulk lỗi (offline)
-│   └── test_kafka_integration.py # Kafka thật (cần broker 127.0.0.1:9092)
 ├── k8s/
 │   └── 01-spark-streaming.yaml  # Manifest triển khai Deployment lên cụm k3s (namespace bigdata)
 ├── config.yaml             # Cấu hình tài nguyên (driver 768m, partitions 4), Kafka, HDFS & ES
@@ -136,20 +133,7 @@ make -C modules/spark_streaming clean
 
 ## 6. Chạy với Kafka Ingestion thật (Liên thông Module 02 -> Module 05)
 
-### Bước 6.1: Kiểm thử tự động với Kafka thật (Integration Tests)
-
-Chạy bộ kiểm thử tự động đọc trực tiếp từ Kafka Broker thật (`127.0.0.1:9092`) với cơ chế `trigger(availableNow=True)`:
-
-```bash
-make -C modules/spark_streaming integration
-```
-*Kết quả xác nhận:*
-- Đọc stream từ topic `movie-events` thật, xác thực schema, dedup `event_id`, tính cửa sổ 10m/1h và static join canonical reference.
-- Đọc stream từ topic `tmdb-snapshots` thật và tính `popularity_delta`.
-
-### Bước 6.2: Khởi động Spark Structured Streaming lắng nghe liên tục
-
-Khi muốn chạy lắng nghe trực tiếp thời gian thực:
+Khi muốn chạy kiểm thử liên thông dữ liệu luồng thực tế:
 
 ```bash
 # 1. Khởi động Kafka Broker cục bộ (Module 02)
@@ -158,10 +142,10 @@ make -C modules/kafka_ingestion start
 # 2. Tạo topics nếu chưa có
 make -C modules/kafka_ingestion topics
 
-# 3. Phát luồng sự kiện vào Kafka
+# 3. Phát luồng sự kiện mẫu vào Kafka
 make -C modules/kafka_ingestion replay RATE=100 BATCH_SIZE=50 LIMIT=500
 
-# 4. Khởi động Spark Structured Streaming lắng nghe Kafka (nhấn Ctrl+C để dừng êm)
+# 4. Khởi động Spark Structured Streaming lắng nghe Kafka
 make -C modules/spark_streaming run-kafka
 ```
 
@@ -169,43 +153,7 @@ Spark sẽ bắt đầu lắng nghe hai topics `movie-events` và `tmdb-snapshot
 
 ---
 
-## 7. Phase 2 · live_pass nhánh movie-events (P4.2/P4.3)
-
-`DATA_CONTRACT_Phase2.md` mục 11.1 và mục 12 bắt nhánh movie-events phải giữ đúng count qua restart, replay và Bulk lỗi
-trước khi được gọi là `live_pass`.
-
-| Trước | Sau |
-| --- | --- |
-| Bulk có item lỗi / mất kết nối: warning rồi chạy tiếp, checkpoint vẫn tiến | `es_sink.bulk_upsert_elasticsearch(strict=True)` mặc định ném lỗi → micro-batch fail, Spark không commit batch, restart chạy lại đúng batch đó |
-| `seen_movie_event_ids`, state cửa sổ trong RAM: restart thì count giảm (ghi đè bằng số mới), event trùng bị cộng lại | `src/window_state.py`: SQLite lưu event_id đã thấy, tổng tuyệt đối từng cửa sổ, `last_batch_id`; mỗi micro-batch một transaction, ghi state **trước** khi ghi ES |
-| Spark chạy lại batch đã ghi một phần có thể cộng hai lần | `batch_id == last_batch_id` → không cộng lại, chỉ ghi lại các document của batch đó bằng giá trị tuyệt đối |
-| Mất state mà checkpoint còn (hoặc ngược lại): không ai biết | `ensure_state_matches_checkpoint`: so query id trong `<checkpoint>/metadata` với state; lệch → `StateMismatchError`, không chạy |
-
-- **State** mặc định ở `data/local/spark_streaming/state/movie_window_state.sqlite3`; đổi bằng `--state-dir` hoặc
-  `SPARK_STATE_DIR`.
-- **Không xóa riêng state hoặc checkpoint `movie_events`.** Muốn chạy lại từ đầu thì xóa cả hai cùng source trên ES rồi
-  replay.
-- **k8s cần sửa trước khi chạy:** checkpoint và state phải ở cùng một volume bền vững (PVC). Checkpoint HDFS (manifest
-  hiện tại) bị từ chối, vì pod restart sẽ mất state trên đĩa container trong khi checkpoint HDFS vẫn còn.
-- **Nhánh TMDB (P5)** vẫn giữ state trong RAM như trước. Nhánh này chỉ nhận thêm `es_sink` strict.
-
-Kiểm thử:
-
-```bash
-SPARK_LOCAL_IP=127.0.0.1 .venv/bin/python -m pytest -q modules/spark_streaming/tests/test_live_pass.py   # offline
-make -s -C modules/kafka_ingestion start                                                    # Kafka local
-make -C modules/spark_streaming integration                                                 # Kafka thật
-```
-
-- `test_live_pass.py` (12 test) chạy trên nguồn stream file, mỗi file là một micro-batch, với checkpoint Spark thật.
-  Các ca: restart giữa các batch; event trùng xuyên restart; ghi ES lỗi rồi chạy lại batch; mất state; reset
-  checkpoint; checkpoint remote; HALF_UP; `es_sink` strict.
-- `test_kafka_integration.py::test_movie_state_survives_restart_and_bulk_failure_with_real_kafka` làm cùng kịch bản
-  trên Kafka thật, với topic riêng tạo rồi xóa.
-- Hai test Kafka cũ đọc topic `movie-events` / `tmdb-snapshots` có sẵn, nên cần topic còn dữ liệu. Retention của Kafka
-  xóa bản ghi cũ, và khi đó hai test này fail vì không có batch nào.
-
-## 8. Triển khai lên Kubernetes (k3s)
+## 7. Triển khai lên Kubernetes (k3s)
 
 Khi hạ tầng k3s đã sẵn sàng:
 
@@ -225,7 +173,7 @@ make -C modules/spark_streaming down
 
 ---
 
-## 9. Xử lý sự cố thường gặp (Troubleshooting)
+## 8. Xử lý sự cố thường gặp (Troubleshooting)
 
 | Dấu hiệu | Nguyên nhân | Cách khắc phục |
 | :--- | :--- | :--- |

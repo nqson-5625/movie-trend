@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.elasticsearch.common.config.es_client import BulkOperationError, ESClient
+from modules.elasticsearch.common.config.es_client import ESClient
 
 logger = logging.getLogger("SparkSpeedLayer")
 
@@ -29,17 +29,11 @@ def bulk_upsert_elasticsearch(
     timeout: int = 10,
     owner: str = "spark_streaming",
     client: Optional[ESClient] = None,
-    strict: bool = True,
 ) -> int:
     """
     Gửi request POST /_bulk lên Elasticsearch thông qua ESClient dùng chung (owner='spark_streaming').
     Tự động đọc ES_USERNAME / ES_PASSWORD từ .env (mặc định tài khoản elastic),
     retry lỗi tạm thời và loại bỏ id_field khỏi body document trước khi lưu.
-
-    strict=True (mặc định, DATA_CONTRACT_Phase2 mục 11.1 bước 2 và mục 12): Bulk có item lỗi (kể cả khi HTTP 200)
-    -> BulkOperationError; lỗi mạng/ES -> ném lại exception. Trong foreachBatch, exception làm micro-batch thất bại nên
-    Spark KHÔNG ghi commit cho batch đó và chạy lại đúng batch khi restart, checkpoint không tiến như đã thành công.
-    strict=False giữ hành vi cũ (warning rồi chạy tiếp), chỉ dùng cho thử nghiệm không cần đủ dữ liệu trên ES.
     """
     rec_list = list(records)
     if not rec_list:
@@ -54,34 +48,28 @@ def bulk_upsert_elasticsearch(
                 base_url=es_http_url,
                 timeout=float(timeout),
             )
-        try:
-            result = es_client.bulk_upsert(
-                index_name=index_name,
-                records=rec_list,
-                id_field=id_field,
-                raise_on_error=False,
-            )
-        except (requests.RequestException, RuntimeError) as e:
-            message = f"Không đẩy được dữ liệu lên Elasticsearch ({es_http_url}, index={index_name}): {e}."
-            if strict:
-                logger.error(f"{message} Micro-batch thất bại để Spark chạy lại.")
-                raise
-            logger.warning(f"{message} Dữ liệu vẫn được lưu ở local output.")
-            return 0
+        result = es_client.bulk_upsert(
+            index_name=index_name,
+            records=rec_list,
+            id_field=id_field,
+            raise_on_error=False,
+        )
         if result.failed_count > 0:
             preview = "; ".join(
                 f"_id={e.doc_id} ({e.status} {e.error_type}: {e.reason})"
                 for e in result.errors[:5]
             )
-            message = (
+            logger.warning(
                 f"Elasticsearch bulk upsert vào {index_name} lỗi {result.failed_count}/"
                 f"{result.total_sent} bản ghi [{preview}]."
             )
-            if strict:
-                logger.error(f"{message} Micro-batch thất bại để Spark chạy lại.")
-                raise BulkOperationError(result)
-            logger.warning(message)
         return result.succeeded_count
+    except (requests.RequestException, RuntimeError) as e:
+        logger.warning(
+            f"Không đẩy được dữ liệu lên Elasticsearch ({es_http_url}, index={index_name}): {e}. "
+            "Dữ liệu vẫn được lưu ở local output."
+        )
+        return 0
     finally:
         if created_client and es_client is not None:
             session = getattr(es_client, "_session", None)
