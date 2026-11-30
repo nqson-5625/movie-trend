@@ -164,5 +164,8 @@ T = 2018-10-01, và được nạp bằng loader P2 vào `dev_p2_*_20261030t0206
 
 ## 7. Chưa thuộc runbook này
 
-- live_pass của Module 05 (P4.2, P4.3): state đang nằm trong RAM; `es_sink` chỉ cảnh báo khi Bulk lỗi.
+- live_pass của Module 05 (P4.2, P4.3): code đã sửa (state movie-events bền vững bằng SQLite, `es_sink` strict
+  ném lỗi khi Bulk lỗi; xem `modules/spark_streaming/README.md` mục 7) và có test restart/replay/Bulk lỗi trên Kafka
+  thật. Chưa gắn `live_pass` cho tới khi chạy replay đầy đủ 100.836 event có restart giữa chừng và manifest k8s để
+  checkpoint + state trên PVC.
 - Dashboard D4 và saved objects (K3).
