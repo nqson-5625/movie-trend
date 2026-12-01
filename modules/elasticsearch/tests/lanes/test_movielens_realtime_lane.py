@@ -586,11 +586,19 @@ def test_snapshot_manifest_checks_contract_counts_and_detects_tampering(tmp_path
     with pytest.raises(ValueError, match="contract"):
         build_manifest(d)  # fixture nhỏ không phải replay đầy đủ 201.627 / 127.770 dòng
     manifest = build_manifest(d, check_contract_counts=False)
-    assert manifest["status"] == "snapshot_pass" and manifest["live_pass"] is False
-    assert manifest["complete_basis"] == "replay_eof"
-    assert manifest["source_complete_through"] == max(r["window_end"] for f in SOURCES for r in fixture(f))
+    assert manifest["status"] == "unverified_fixture" and manifest["live_pass"] is False
+    assert manifest["complete_basis"] is None and manifest["source_complete_through"] is None
     write_json(d / "manifest.json", manifest)
     assert load_manifest(d)["snapshot_id"] == "20990101T000000Z"
+    from modules.elasticsearch.lanes.movielens_realtime.source_snapshot import load_snapshot
+    with pytest.raises(ValueError, match="chỉ được nạp vào dev_p4_"):
+        load_snapshot(d, object())
+    forged = {**manifest, "status": "snapshot_pass", "complete_basis": "replay_eof",
+              "source_complete_through": "2018-09-20T13:00:00Z"}
+    write_json(d / "manifest.json", forged)
+    with pytest.raises(ValueError, match="không được khai báo EOF"):
+        load_manifest(d)
+    write_json(d / "manifest.json", manifest)
     with (d / "genre_realtime.jsonl").open("a", encoding="utf-8") as fh:
         fh.write("\n")
     with pytest.raises(ValueError, match="đã đổi"):

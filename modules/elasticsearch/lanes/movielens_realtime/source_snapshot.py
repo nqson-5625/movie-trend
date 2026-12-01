@@ -164,13 +164,15 @@ def build_manifest(snapshot_dir: Path, check_contract_counts: bool = True) -> di
         files[family] = {"file": path.name, "sha256": sha256_file(path), **prof}
     if errors:
         raise ValueError("Snapshot không hợp lệ: " + "; ".join(errors))
-    complete_through = max(f["window_end_max"] for f in files.values())
+    # Matching the full contract counts proves this is the complete replay. A
+    # smaller fixture cannot establish EOF or a complete event-time boundary.
+    complete_through = max(f["window_end_max"] for f in files.values()) if check_contract_counts else None
     return {
         "snapshot_id": snapshot_dir.name.split("=", 1)[-1],
         "producer": "spark_streaming (Module 05), replay MovieLens",
-        "status": "snapshot_pass",
+        "status": "snapshot_pass" if check_contract_counts else "unverified_fixture",
         "live_pass": False,
-        "complete_basis": "replay_eof",
+        "complete_basis": "replay_eof" if check_contract_counts else None,
         "source_complete_through": complete_through,
         "contract_counts_checked": check_contract_counts,
         "files": files,
@@ -191,8 +193,15 @@ def load_manifest(snapshot_dir: Path) -> dict[str, Any]:
     for family, info in manifest["files"].items():
         if sha256_file(snapshot_dir / info["file"]) != info["sha256"]:
             raise ValueError(f"{info['file']} đã đổi sau khi lập manifest; chạy lại lệnh manifest")
-    if manifest.get("status") != "snapshot_pass":
-        raise ValueError("Manifest không ở trạng thái snapshot_pass")
+    if manifest.get("contract_counts_checked") is True:
+        if manifest.get("status") != "snapshot_pass" or manifest.get("complete_basis") != "replay_eof":
+            raise ValueError("Manifest replay đầy đủ không có trạng thái snapshot_pass/replay_eof")
+        verified = build_manifest(snapshot_dir, check_contract_counts=True)
+        if manifest != verified:
+            raise ValueError("Manifest không khớp snapshot đã đối soát; chạy lại lệnh manifest")
+    elif (manifest.get("status") != "unverified_fixture" or manifest.get("complete_basis") is not None
+          or manifest.get("source_complete_through") is not None):
+        raise ValueError("Manifest chưa đối soát contract không được khai báo EOF hoặc mốc complete")
     return manifest
 
 
@@ -209,6 +218,8 @@ def load_snapshot(snapshot_dir: Path, client: Any, target_prefix: str = "", repl
     """Nạp hai source lên ES và đối chiếu lại; trả nội dung báo cáo nguồn."""
     from modules.elasticsearch.lanes.movielens_realtime.load_fixtures import check_template
     manifest = load_manifest(snapshot_dir)
+    if not target_prefix and manifest["status"] != "snapshot_pass":
+        raise ValueError("Snapshot chưa đối soát contract chỉ được nạp vào dev_p4_, không nạp source canonical")
     indices = []
     for family, info in manifest["files"].items():
         index = f"{target_prefix}{family}"
@@ -256,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         path = write_json(snapshot_dir / "manifest.json", manifest)
         for family, info in manifest["files"].items():
             print(f"[OK] {family}: {info['rows']} dòng {info['sizes']}")
-        print(f"[OK] source_complete_through={manifest['source_complete_through']} (replay_eof); manifest: {path}")
+        print(f"[OK] status={manifest['status']}, source_complete_through={manifest['source_complete_through']}; manifest: {path}")
         return 0
 
     if args.replace and not args.target_prefix:
