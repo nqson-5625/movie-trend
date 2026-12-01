@@ -259,6 +259,27 @@ lane (mapping `dynamic=strict`):
 | `snapshot_version`, `history_analytics_run_id`, `analytics_run_id`, `published_at`, `updated_at` | keyword / date | Provenance: phân biệt event time, processing (`updated_at`) và publish time |
 | `timeline_mode` | keyword | `replay_history`: nhãn "replay lịch sử", không gọi là realtime hiện tại |
 
+### Saved objects D4
+
+D4 nằm trong bundle chung `modules/kibana/saved_objects/MovieTrend_Kibana_8.15.3.ndjson` (các object
+`mt-p2-8153-d4*`, `dv_d4_*`). Quy tắc dưới đây được khóa bằng `modules/kibana/tests/test_d04_dashboard.py`:
+
+| Panel | Cách dựng | Vì sao |
+| --- | --- | --- |
+| Control `window_size` | `singleSelect`, mặc định `10m` | Contract: đúng một size mỗi lần |
+| KPI cửa sổ / current count | Dòng phụ `số size đang lọc: N` | Ai bấm xóa control thì thấy ngay N = 2 (đang trộn size) |
+| KPI previous | Số entity có previous trên tổng entity | Không hiện N/A khi cửa sổ không có previous |
+| Nguồn snapshot | `snapshot_version`, `timeline_mode`, history run, `source_complete_through`, `published_at` | Nhãn replay lịch sử và provenance |
+| Bảng phim / thể loại | ID + tên + size + có previous + hiện tại + trước + score; top 10 theo score giảm dần | Không lọc bỏ dòng thiếu previous (Trước/Score hiện `-`, khác `0`); không lấy top theo alphabet |
+| Lịch sử | Data View history, size/đối tượng lấy từ control, tách series `entity_type › window_size` | Không ghi cứng `10m`/`movie` trong query |
+
+Ngày hiển thị dạng `YYYY-MM-DD HH:mm` (`fieldFormatMap` của hai Data View D4); múi giờ UTC do `kibana.yml`
+(`dateFormat:tz`). Giới hạn còn lại: Kibana 8.15 vẫn cho bấm nút xóa của control, nên lúc đó KPI tính trên cả hai
+size, còn bảng tách dòng theo cột Size.
+
+Kiểm tay: import bundle vào Space `integration` (nơi bootstrap đã tạo `dv_*`; import vào Space khác thì Kibana đổi
+ID và link điều hướng hỏng), mở D4, đổi control `10m`/`1h` và `movie`/`genre`.
+
 ## Số đối chứng với dữ liệu thật
 
 | Bảng | Số dòng kỳ vọng |
