@@ -241,7 +241,8 @@ def jsonl(rows: list[dict]) -> str:
 
 def render() -> dict[str, str]:
     movies, genres = build_sources()
-    history = build_history(movies, genres)
+    latest_complete_through = max(s["source_complete_through"] for s in SNAPSHOTS)
+    history = [r for r in build_history(movies, genres) if r["window_end"] <= latest_complete_through]
     files = {
         "snapshots.json": json.dumps(build_snapshots_manifest(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         "movie_realtime_stats.jsonl": jsonl(movies),

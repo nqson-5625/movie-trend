@@ -51,7 +51,7 @@ contracts/phase2/movielens_realtime/
     ├── snapshots.json                                   history generation + mốc complete của từng snapshot đã publish
     ├── movie_realtime_stats.jsonl                       34 dòng
     ├── genre_realtime.jsonl                             54 dòng
-    ├── analytics_growth.jsonl                           88 dòng (= 34 movie + 54 genre)
+    ├── analytics_growth.jsonl                           78 dòng (chỉ window complete tới 12:00Z)
     ├── analytics_growth_current.fixture-p4-s001.jsonl   15 dòng  READY
     └── analytics_growth_current.fixture-p4-s002.jsonl   22 dòng  READY (version mới nhất)
 ```
@@ -70,7 +70,8 @@ và 999001 (cố ý không có trong reference).
 | Current | `fixture-p4-s002` (history g1) | `12:00Z` | `11:50` | `11:00` | `2026-11-26T02:00:00Z` |
 
 Lifecycle: source → history g1 → s001 → s002. Cả hai snapshot tham chiếu `history_analytics_run_id` là generation có
-thật trong fixture, và generation đó được publish **trước** snapshot nên không có dữ liệu "từ tương lai".
+thật trong fixture, và generation đó được publish **trước** snapshot. History fixture chỉ chứa các cửa sổ đã complete
+tới 12:00Z; s001 là phép chọn mốc cũ 11:50Z trên cùng generation để kiểm thử hai version và rollback.
 Fixture chỉ lưu snapshot đã READY/publish. Các candidate lỗi (thiếu size 1h, thiếu entity type, thiếu một entity,
 trùng khóa, chọn window chưa complete, business field lệch history, `selected_window_start` sai) được **dựng ngay trong
 test** từ s002 và phải bị READY check từ chối; chúng không có `published_at` và không lưu thành file.
@@ -78,7 +79,7 @@ test** từ s002 và phải bị READY check từ chối; chúng không có `pub
 | Ca bắt buộc | Có trong fixture |
 | --- | --- |
 | Hai size | 10m và 1h; mỗi size cộng đủ 25 rating / 45 genre assignment |
-| Window cũ / được chọn / chưa complete | 10m: 11:30 cũ, 11:50 chọn, 12:00 chưa complete. 1h: 09:00 cũ, 11:00 chọn, 12:00 chưa complete. Window 12:00 có trong source và history nhưng không vào current |
+| Window cũ / được chọn / chưa complete | 10m: 11:30 cũ, 11:50 chọn, 12:00 chưa complete. 1h: 09:00 cũ, 11:00 chọn, 12:00 chưa complete. Window 12:00 chỉ có trong source, không vào history hoặc current |
 | Movie + genre | Mọi snapshot READY có cả `entity_type=movie` và `genre` ở cả hai size |
 | Previous có | Ví dụ 10m s002: phim 222 current 3, previous 1, score 1,0; phim 218 current 1, previous 2, score −0,333 |
 | Score = 0 khác null | Phim 227 10m s002 và phim 343 1h s002: current = previous nên score `0.0` |
@@ -116,7 +117,7 @@ PYTHONPATH=. make -C modules/elasticsearch init-templates
 .venv/bin/python -m modules.elasticsearch.lanes.movielens_realtime.load_fixtures --replace
 ```
 
-Kết quả: `dev_p4_movie_realtime_stats` 34, `dev_p4_genre_realtime` 54, `dev_p4_analytics_growth` 88,
+Kết quả: `dev_p4_movie_realtime_stats` 34, `dev_p4_genre_realtime` 54, `dev_p4_analytics_growth` 78,
 `dev_p4_analytics_growth_current-vfixture-p4-s001` 15, `dev_p4_analytics_growth_current-vfixture-p4-s002` 22 document.
 Loader từ chối ghi nếu template chưa được cài. Chạy lại không nhân đôi document vì ghi đè theo `_id`.
 Thêm `--with-query8-batch` để nạp cả phía Batch của query 8 (fixture P2) vào `dev_p4_movie_batch_stats-q8` (5) và
@@ -144,7 +145,7 @@ Một lần chạy làm theo contract 6.2 / 11.1:
    - hai size cộng ra cùng số rating.
    Sai ở đâu thì dừng, không ghi gì.
 2. `analytics_growth.sql`: mỗi source window một dòng. Previous là đúng `window_start - window_size`.
-3. Upsert history theo full key. Sau đó đọc lại ES các document của generation này (`analytics_run_id`) và so số
+3. Chỉ upsert history có `window_end <= source_complete_through` theo full key. Sau đó đọc lại ES các document của generation này (`analytics_run_id`) và so số
    dòng, tổng với Spark.
 4. `analytics_growth_current.sql` chạy trên đúng generation đó: `W_s = max(window_start)` với
    `window_end <= source_complete_through`.
@@ -186,11 +187,12 @@ Job **không** đổi alias. P5 chạy publisher dùng chung trên READY report.
   - selected W, history generation, `source_complete_through` + `complete_basis` và tổng source.
 - Report dev có alias `dev_p4_analytics_growth_current`. Alias này không nằm trong allowlist nên publisher từ chối
   (có test), tránh vô tình publish fixture lên alias thật.
+- Job cũng từ chối tạo READY report canonical nếu một trong hai source index có tiền tố `dev_`.
 
 Đã chạy end-to-end trên ES local với fixture:
 - mốc 12:00 cho ra 22 document, W 11:50 / 11:00 (giống s002);
 - mốc 11:50 cho ra 15 document, W 11:40 / 10:00 (giống s001);
-- chạy lại thì history vẫn 88 document, không nhân đôi;
+- chạy lại thì history vẫn 78 document, không nhân đôi;
 - dùng lại một `snapshot_version` đã có thì bị từ chối.
 
 ## Truy vấn bắt buộc của P4: query 7, 8 (contract mục 8.1)

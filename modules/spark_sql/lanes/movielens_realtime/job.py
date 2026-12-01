@@ -4,7 +4,8 @@ Luồng một lần chạy (DATA_CONTRACT_Phase2 mục 6.2, 11.1 bước 3-6; ru
   1. Đọc rt_movie / rt_genre (source Spark Streaming) + reference title, kiểm tra source (size, align, khóa, tổng
      hai size bằng nhau). Sai ở đâu thì dừng, không ghi gì.
   2. SQL sql/analytics_growth.sql: một dòng mỗi source window, previous đúng window_start - window_size.
-  3. Upsert history theo full key vào analytics_growth (hoặc dev_p4_analytics_growth), rồi đọc lại ES: số document
+  3. Chỉ upsert history có window_end <= source_complete_through theo full key vào analytics_growth
+     (hoặc dev_p4_analytics_growth), rồi đọc lại ES: số document
      của generation này (analytics_run_id) và các tổng phải khớp Spark.
   4. SQL sql/analytics_growth_current.sql trên CHÍNH generation đó (đã ghim): W_s theo source_complete_through.
   5. READY check: đủ hai size, đủ movie + genre, đúng W_s, không window chưa complete, khóa không trùng, business
@@ -383,6 +384,8 @@ def run_pipeline(*, spark: SparkSession, client: Any, movie_index: str, genre_in
 
     if complete_basis not in COMPLETE_BASES:
         raise ValueError(f"complete_basis phải thuộc {COMPLETE_BASES}")
+    if not target_prefix and (movie_index.startswith("dev_") or genre_index.startswith("dev_")):
+        raise ValueError("Source dev_* chỉ được build với --target-prefix dev_p4_, không tạo READY canonical")
     complete_through = fmt_utc(parse_utc(complete_through))
     version = version.lower()
     history_run_id, current_run_id = f"growth-history-{version}", f"growth-current-{version}"
@@ -402,8 +405,11 @@ def run_pipeline(*, spark: SparkSession, client: Any, movie_index: str, genre_in
     ref_rows = register_reference(spark, reference)
     sources = check_sources(spark)
     history_published_at = utc_now()
-    history = with_common_columns(build_history(spark, timeline_mode), schema_version, history_run_id,
-                                  history_published_at).cache()
+    # Only complete source windows have stable business keys and values. Build
+    # previous counts from the full source, then persist the stable slice.
+    history = (with_common_columns(build_history(spark, timeline_mode), schema_version, history_run_id,
+                                   history_published_at)
+               .filter(F.col("window_end") <= F.to_timestamp(F.lit(complete_through))).cache())
     history_rows = history.count()
     summary["history_rows"] = history_rows
     print(f"[OK] source hợp lệ {json.dumps(sources)}; history {history_rows} dòng, reference {ref_rows} phim")

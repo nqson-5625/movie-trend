@@ -108,7 +108,8 @@ def sources(spark, movies: list[dict], genres: list[dict] | None = None):
 
 @pytest.fixture(scope="module")
 def history(spark):
-    df = build_history(spark)
+    boundary = max(s["source_complete_through"] for s in SNAPSHOTS)
+    df = build_history(spark).filter(F.col("window_end") <= F.to_timestamp(F.lit(boundary)))
     return with_common_columns(df, SCHEMA_VERSION, GENERATION["analytics_run_id"], GENERATION["published_at"]).cache()
 
 
@@ -202,13 +203,15 @@ def test_current_sql_reproduces_each_published_snapshot(spark, history, snap):
 
 
 def test_newer_incomplete_window_is_never_selected(spark, history):
-    """History có cửa sổ 12:00 (kết thúc sau mốc 12:00Z) nhưng current chỉ được lấy cửa sổ đã complete."""
+    """Source có cửa sổ 12:00 chưa complete; history materialized không chứa chúng."""
     boundary = SNAPSHOTS[-1]["source_complete_through"]
+    source_history = build_history(spark)
     newest = {r["window_size"]: r["w"] for r in collect_utc(
-        history.groupBy("window_size").agg(F.max("window_start").alias("w")))}
+        source_history.groupBy("window_size").agg(F.max("window_start").alias("w")))}
     selected = selected_windows(history, boundary)
     for size in ("10m", "1h"):
         assert newest[size] > selected[size], "fixture phải có cửa sổ mới hơn W nhưng chưa complete"
+        assert not history.filter(F.col("window_end") > F.to_timestamp(F.lit(boundary))).count()
         rows = collect_utc(build_current(spark, history, boundary, "t").filter(F.col("window_size") == size))
         assert {r["window_start"] for r in rows} == {selected[size]}
         assert all(r["window_end"] <= boundary for r in rows)
@@ -241,13 +244,13 @@ def valid_snapshot(spark, history):
 
 
 def _incomplete(rows: list[dict], at_w: dict, history_rows: list[dict]) -> list[dict]:
-    """Thay toàn bộ 10m bằng cửa sổ mới hơn chưa complete lấy từ history."""
+    """Thay một cửa sổ 10m bằng cửa sổ nguồn chưa complete."""
     boundary = rows[0]["source_complete_through"]
-    newer = [h for h in history_rows if h["window_size"] == "10m" and h["window_end"] > boundary]
-    meta = {k: rows[0][k] for k in ("schema_version", "analytics_run_id", "published_at", "snapshot_version",
-                                    "source_complete_through", "history_analytics_run_id")}
-    return [r for r in rows if r["window_size"] != "10m"] + [
-        {**{f: h[f] for f in BUSINESS_FIELDS}, **meta, "selected_window_start": h["window_start"]} for h in newer]
+    newer = next(h for h in fixture("movie_realtime_stats")
+                 if h["window_size"] == "10m" and h["window_end"] > boundary)
+    return [{**r, "window_start": newer["window_start"], "window_end": newer["window_end"],
+             "selected_window_start": newer["window_start"]} if r["window_size"] == "10m" else r
+            for r in rows]
 
 
 BROKEN_CURRENT = {

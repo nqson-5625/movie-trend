@@ -309,6 +309,8 @@ def test_history_has_one_row_per_source_window_with_exact_previous():
     for entity_type, (rows, field) in sources.items():
         index = {(r["window_size"], r["window_start"], str(r[field])): r for r in rows}
         for r in rows:
+            if r["window_end"] > max(s["source_complete_through"] for s in snapshots()):
+                continue
             key = (r["window_size"], r["window_start"], entity_type, str(r[field]))
             expected_keys.add(key)
             h = history[key]
@@ -324,7 +326,7 @@ def test_history_has_one_row_per_source_window_with_exact_previous():
                 c, p = r["interaction_count"], prev["interaction_count"]
                 assert h["previous_window_present"] is True and h["previous_window_count"] == p
                 assert h["trending_score"] == pytest.approx((c - p) / (p + 1))
-    assert set(history) == expected_keys, "history phải đủ và chỉ gồm các source window"
+    assert set(history) == expected_keys, "history phải đủ và chỉ gồm các source window đã complete"
     assert len(fixture("analytics_growth")) == len(expected_keys)
 
 
@@ -401,11 +403,13 @@ def test_every_analytics_row_has_id_and_name_for_dashboard():
         "fixture phải có ca name fallback"
 
 
-def test_history_has_incomplete_window_newer_than_every_boundary():
+def test_history_excludes_incomplete_source_windows():
     latest_boundary = max(s["source_complete_through"] for s in snapshots())
     for size in SIZES:
         assert any(r["window_size"] == size and r["window_end"] > latest_boundary
-                   for r in fixture("analytics_growth")), f"{size} cần một window chưa complete"
+                   for r in fixture("movie_realtime_stats")), f"{size} cần một source window chưa complete"
+        assert not any(r["window_size"] == size and r["window_end"] > latest_boundary
+                       for r in fixture("analytics_growth"))
 
 
 # ---------------- fixture: analytics_growth_current ----------------
@@ -453,13 +457,13 @@ def test_ready_snapshot_has_exactly_one_window_per_size(snap):
 
 
 def _incomplete_window(rows: list[dict]) -> list[dict]:
-    """Thay 10m bằng window mới hơn nhưng chưa complete lấy từ history."""
+    """Thay 10m bằng window nguồn mới hơn nhưng chưa complete."""
     boundary = rows[0]["source_complete_through"]
-    newer = [h for h in fixture("analytics_growth") if h["window_size"] == "10m" and h["window_end"] > boundary]
-    meta = {k: rows[0][k] for k in ("schema_version", "analytics_run_id", "published_at", "snapshot_version",
-                                    "source_complete_through", "history_analytics_run_id")}
-    return [r for r in rows if r["window_size"] != "10m"] + [
-        {**h, **meta, "selected_window_start": h["window_start"]} for h in newer]
+    newer = next(h for h in fixture("movie_realtime_stats")
+                 if h["window_size"] == "10m" and h["window_end"] > boundary)
+    return [{**r, "window_start": newer["window_start"], "window_end": newer["window_end"],
+             "selected_window_start": newer["window_start"]} if r["window_size"] == "10m" else r
+            for r in rows]
 
 
 BROKEN_SNAPSHOTS = {

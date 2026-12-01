@@ -37,7 +37,7 @@ FIXTURES = ROOT / "contracts/phase2/movielens_realtime/fixtures"
 LANES = ROOT / "modules/elasticsearch/lanes"
 COMPONENTS = ROOT / "modules/elasticsearch/common/templates/components"
 REFERENCE_SAMPLE = ROOT / "contracts/samples/movie-reference.sample.tsv"
-MOVIE_SRC, GENRE_SRC = "dev_p4_movie_realtime_stats", "dev_p4_genre_realtime"
+MOVIE_SRC, GENRE_SRC = "movie_realtime_stats", "genre_realtime"
 BOUNDARY = json.loads((FIXTURES / "snapshots.json").read_text(encoding="utf-8"))["snapshots"][-1][
     "source_complete_through"]
 
@@ -182,7 +182,9 @@ def test_full_run_writes_history_current_and_publishable_ready_report(spark, tmp
     es = seeded()
     summary = run(spark, es, tmp_path, "t1")
     assert summary["status"] == "READY" and summary["current_rows"] == 22
-    assert es.count("analytics_growth") == len(read_jsonl("analytics_growth.jsonl"))
+    expected_history = [r for r in read_jsonl("analytics_growth.jsonl") if r["window_end"] <= BOUNDARY]
+    assert es.count("analytics_growth") == len(expected_history)
+    assert all(d["window_end"] <= BOUNDARY for d in es.indices["analytics_growth"].values())
     assert es.count("analytics_growth_current-vt1") == 22
     report = load_versioned_ready_report(tmp_path / "p4_growth_current_ready_t1.json")
     validate_versioned_ready_report(report)
@@ -252,6 +254,15 @@ def test_broken_source_stops_before_any_write(spark, tmp_path):
     es.indices[MOVIE_SRC]["extra"] = {**doc, "window_start": "2018-09-20T09:11:00Z", "window_end": "2018-09-20T09:21:00Z"}
     with pytest.raises(ValueError, match="misaligned"):
         run(spark, es, tmp_path, "t1")
+    assert es.bulk_calls == []
+
+
+def test_dev_sources_cannot_create_canonical_ready_report(spark, tmp_path):
+    es = seeded()
+    with pytest.raises(ValueError, match="Source dev_"):
+        run_pipeline(spark=spark, client=es, movie_index="dev_p4_movie_realtime_stats", genre_index=GENRE_SRC,
+                     reference=REFERENCE_SAMPLE, complete_through=BOUNDARY,
+                     complete_basis="fixture_declared_watermark", version="t1", report_dir=tmp_path)
     assert es.bulk_calls == []
 
 
