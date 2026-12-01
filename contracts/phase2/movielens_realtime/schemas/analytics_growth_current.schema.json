@@ -13,6 +13,7 @@
     "window_size",
     "entity_type",
     "entity_key",
+    "entity_name",
     "movieId",
     "genre",
     "title",
@@ -63,6 +64,11 @@
     "entity_key": {
       "type": "string",
       "minLength": 1
+    },
+    "entity_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Tên hiển thị luôn khác null: title của phim, 'MovieLens <movieId>' khi thiếu title, tên genre với dòng genre"
     },
     "movieId": {
       "type": [

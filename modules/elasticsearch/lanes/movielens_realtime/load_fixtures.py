@@ -9,6 +9,7 @@ Cần ES đang chạy, port-forward 9200, .env có ES_* và đã `make -C module
 
     .venv/bin/python -m modules.elasticsearch.lanes.movielens_realtime.load_fixtures            # nạp/ghi đè theo _id
     .venv/bin/python -m modules.elasticsearch.lanes.movielens_realtime.load_fixtures --replace  # xóa index dev rồi nạp lại
+    ... --with-query8-batch   # nạp thêm phía Batch của query 8 (fixture P2, T = 2018-09-20T11:00:00Z)
 """
 from __future__ import annotations
 
@@ -24,6 +25,10 @@ from modules.spark_sql.common.writers.key_serializer import build_record_id
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 FIXTURES_DIR = PROJECT_ROOT / "contracts/phase2/movielens_realtime/fixtures"
 PREFIX = "dev_p4_"
+# Phía Batch của query 8 do P2 sinh từ chính fixture này (contracts/phase2/movie_batch/fixtures/query8/).
+Q8_BATCH_DIR = PROJECT_ROOT / "contracts/phase2/movie_batch/fixtures/query8"
+Q8_BATCH_FAMILIES = ("movie_batch_stats", "movie_daily_stats")
+Q8_SUFFIX = "-q8"
 
 # Source RT: _id literal đúng như Spark Streaming (concat_ws("|", ...)) để fixture không lệch writer canonical.
 SOURCE_ID_FIELDS = {
@@ -80,6 +85,17 @@ def load_plan() -> list[tuple[str, str, list[dict]]]:
     return plan
 
 
+def query8_batch_plan() -> list[tuple[str, str, list[dict]]]:
+    """dev_p4_movie_batch_stats-q8 / dev_p4_movie_daily_stats-q8, _id giống hệt loader của P2."""
+    from modules.elasticsearch.lanes.movie_batch.load_fixtures import build_records as batch_records
+    plan = []
+    for family in Q8_BATCH_FAMILIES:
+        lines = (Q8_BATCH_DIR / f"{family}.jsonl").read_text(encoding="utf-8").splitlines()
+        rows = [json.loads(line) for line in lines if line.strip()]
+        plan.append((family, f"{PREFIX}{family}{Q8_SUFFIX}", batch_records(family, rows)))
+    return plan
+
+
 def check_template(client: ESClient, index: str, fields: set[str]) -> None:
     """Index phải được tạo từ template của lane (dynamic=strict, đủ field), không để ES tự đoán mapping."""
     simulated = client._request("POST", f"/_index_template/_simulate_index/{index}").json()
@@ -93,10 +109,13 @@ def check_template(client: ESClient, index: str, fields: set[str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Nạp fixture movielens_realtime vào index dev_p4_")
     parser.add_argument("--replace", action="store_true", help="xóa index dev cũ trước khi nạp")
+    parser.add_argument("--with-query8-batch", action="store_true",
+                        help="nạp thêm phía Batch của query 8 vào dev_p4_movie_*_stats-q8")
     args = parser.parse_args()
 
     client = ESClient(owner="p4")
-    for _family, index, records in load_plan():
+    plan = load_plan() + (query8_batch_plan() if args.with_query8_batch else [])
+    for _family, index, records in plan:
         if args.replace:
             client.delete_index(index)
         check_template(client, index, {k for r in records for k in r if k != "_id"})
