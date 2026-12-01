@@ -71,17 +71,23 @@ def q07_top_growth(spark: SparkSession, window_size: str, window_start: str, ent
 
 
 def check_query8_inputs(spark: SparkSession, window_size: str) -> str:
-    """Batch chỉ được có một T; không cửa sổ RT nào của size này cắt ngang T (nếu có thì đếm trùng/thiếu)."""
-    cutoffs = spark.sql("SELECT DISTINCT batch_cutoff_time FROM batch_movie_daily").collect()
-    if len(cutoffs) != 1:
-        raise ValueError(f"batch_movie_daily phải thuộc đúng một Batch run (một T), có {len(cutoffs)} giá trị")
+    """Hai nguồn Batch phải cùng một run/T; không cửa sổ RT nào cắt ngang T."""
+    metadata = {}
+    for view in ("batch_movie_daily", "batch_movie"):
+        values = spark.sql(f"SELECT DISTINCT batch_run_id, batch_cutoff_time FROM {view}").collect()
+        if len(values) != 1 or any(value is None for value in values[0]):
+            raise ValueError(f"{view} phải thuộc đúng một Batch run (một batch_run_id, một T); "
+                             f"có {len(values)} cặp metadata")
+        metadata[view] = (values[0]["batch_run_id"], values[0]["batch_cutoff_time"])
+    if metadata["batch_movie_daily"] != metadata["batch_movie"]:
+        raise ValueError(f"Hai nguồn Batch khác batch_run_id hoặc T: {metadata}")
     straddle = spark.sql("""
         SELECT COUNT(*) FROM rt_movie r CROSS JOIN (SELECT MAX(batch_cutoff_time) AS t FROM batch_movie_daily) c
         WHERE r.window_size = :window_size AND r.window_start < c.t AND r.window_end > c.t
     """, args={"window_size": window_size}).collect()[0][0]
     if straddle:
         raise ValueError(f"{straddle} cửa sổ {window_size} cắt ngang T: T phải trùng biên cửa sổ")
-    return str(cutoffs[0][0])
+    return str(metadata["batch_movie_daily"][1])
 
 
 def q08_batch_vs_realtime(spark: SparkSession, window_size: str, rt_complete_through: str | None = None) -> DataFrame:

@@ -477,5 +477,19 @@ def test_q08_rejects_mixed_batch_runs(spark):
     daily, movies = q8_batch()
     mixed = daily[:1] + [{**r, "batch_cutoff_time": "2018-10-01T00:00:00Z"} for r in daily[1:]]
     with batch_views(spark, mixed, movies):
-        with pytest.raises(ValueError, match="một T"):
+        with pytest.raises(ValueError, match="một Batch run"):
+            q08_batch_vs_realtime(spark, "1h")
+
+
+def test_q08_rejects_same_cutoff_from_different_batch_runs(spark):
+    daily, movies = q8_batch()
+    with batch_views(spark, daily + [{**daily[0], "batch_run_id": "other-run"}], movies):
+        with pytest.raises(ValueError, match="một Batch run"):
+            q08_batch_vs_realtime(spark, "1h")
+
+
+def test_q08_rejects_batch_views_from_different_runs(spark):
+    daily, movies = q8_batch()
+    with batch_views(spark, daily, [{**r, "batch_run_id": "other-run"} for r in movies]):
+        with pytest.raises(ValueError, match="khác batch_run_id"):
             q08_batch_vs_realtime(spark, "1h")

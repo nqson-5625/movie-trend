@@ -202,7 +202,7 @@ SQL ở `sql/queries/`, hàm Python ở `modules/spark_sql/lanes/movielens_realt
 | # | Truy vấn | Cách tính |
 | --- | --- | --- |
 | 7 | Top tăng | `analytics_growth` của **đúng một** `window_size` + `window_start` + `entity_type`; xếp `trending_score` giảm dần, hòa thì `current_window_count` giảm dần rồi `movieId`/`entity_key` tăng. Previous thiếu: score NULL, **không có hạng**, chỉ hiện khi `--include-missing-previous` và đứng cuối |
-| 8 | Batch vs RT | Batch: `batch_movie_daily` (< T). RT: `rt_movie` một size, `window_start >= T`, tùy chọn chỉ cửa sổ `window_end <= --rt-complete-through`. Ghép theo phim; `in_batch`/`in_realtime` cho biết phim có ở phía nào. Từ chối nếu Batch có nhiều T hoặc có cửa sổ RT cắt ngang T |
+| 8 | Batch vs RT | Batch: `batch_movie_daily` (< T). RT: `rt_movie` một size, `window_start >= T`, tùy chọn chỉ cửa sổ `window_end <= --rt-complete-through`. Ghép theo phim; `in_batch`/`in_realtime` cho biết phim có ở phía nào. Từ chối nếu hai source Batch khác run/T, một source có nhiều run/T hoặc cửa sổ RT cắt ngang T |
 
 ```bash
 # Query 7: W lấy theo mốc complete (hoặc truyền --window-start)
