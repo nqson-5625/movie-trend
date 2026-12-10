@@ -104,6 +104,7 @@ def test_current_data_view_field_cache_has_id_and_name_fields():
 
 def test_window_size_control_allows_exactly_one_size():
     size = _controls()["window_size"]
+    assert size["title"] == "Window size"
     assert size["singleSelect"] is True
     assert len(size["selectedOptions"]) == 1
     refs = _panel_refs()
@@ -170,19 +171,19 @@ def test_current_lenses_read_only_current_data_view():
             assert _data_view_of(OBJECTS[lens_id]) == CURRENT_DV, lens_id
 
 
-def test_dashboard_labels_replay_and_shows_provenance():
+def test_dashboard_labels_replay_without_extra_snapshot_table():
     attrs = _dashboard()["attributes"]
     assert "replay" in attrs["description"].lower()
-    source = OBJECTS["mt-p2-8153-d4-source"]
-    assert "replay" in source["attributes"]["title"].lower()
-    fields = set(_columns_by_field(source))
-    assert {"snapshot_version", "timeline_mode", "history_analytics_run_id",
-            "source_complete_through", "published_at"} <= fields
+    assert "mt-p2-8153-d4-source" not in OBJECTS
+    assert all(p["panelIndex"] != "p-d4-source" for p in json.loads(attrs["panelsJSON"]))
 
 
-def test_kpis_expose_mixed_window_sizes():
-    for lens_id in ("mt-p2-8153-d4-window", "mt-p2-8153-d4-current"):
+def test_kpis_match_other_dashboard_cards():
+    panels = json.loads(_dashboard()["attributes"]["panelsJSON"])
+    for suffix in ("window", "current", "previous", "published"):
+        lens_id = f"mt-p2-8153-d4-{suffix}"
         lens = OBJECTS[lens_id]
         vis = lens["attributes"]["state"]["visualization"]
-        sec = _layer(lens)["columns"][vis["secondaryMetricAccessor"]]
-        assert sec["operationType"] == "unique_count" and sec["sourceField"] == "window_size"
+        assert "secondaryMetricAccessor" not in vis
+        assert _layer(lens)["columnOrder"] == ["measure"]
+        assert next(p for p in panels if p["panelIndex"] == f"p-d4-{suffix}")["gridData"]["h"] == 4
